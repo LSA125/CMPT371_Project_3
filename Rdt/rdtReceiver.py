@@ -1,4 +1,4 @@
-# Name: Gavin Burns (301634542), <partner> (<their number>)
+# Name: Gavin Burns (301634542), Stefan Pricope (301462068)
 """The receiving half of the protocol: Go-Back-N and Selective Repeat.
 
 Go-Back-N keeps a receive window of one and buffers nothing. Selective Repeat
@@ -55,10 +55,12 @@ class Receiver:
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
+        self.window = segment.checkWindow(protocol)
         self.buffer = RdtBuffer(config.RCV_BUF)
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.last_fin = None
+        self.delivered = 0
 
     def start(self):
         """Start the network thread.
@@ -90,7 +92,8 @@ class Receiver:
         while True:
             seg = self.buffer.getNext(timeout=0.05)
             if seg is not None:
-                segment.traceDeliver(seg.seqNum, len(seg.payload))
+                segment.traceDeliver(self.delivered, len(seg.payload))
+                self.delivered += 1
                 return seg.payload
             with self.lock:
                 fin_seen = self.last_fin is not None
@@ -139,26 +142,65 @@ class Receiver:
                 segment.traceSend(reply, expected, expected, free)
                 continue
 
-            if seg.seqNum == segment.mask(expected):
-                if self.buffer.putSeqNum(seg, expected):
-                    expected += 1
+            if self.protocol == "gbn":
+                if seg.seqNum == segment.mask(expected):
+                    if self.buffer.putSeqNum(seg, expected):
+                        expected += 1
+                    else:
+                        segment.traceDrop(seg.seqNum, "window")
                 else:
                     segment.traceDrop(seg.seqNum, "window")
-            else:
-                segment.traceDrop(seg.seqNum, "window")
-                if expected == 0:
-                    continue
+                    if expected == 0:
+                        continue
 
-            free = self.buffer.freeSlots()
-            ack = RDTSegment(
-                ackNum=segment.mask(expected - 1),
-                flags=segment.FLAG_ACK,
-                rcvWin=free,
-            )
-            self.sock.sendto(ack.pack(), self.channelAddr)
-            expected = self.buffer.firstEmpty()
-            segment.traceSend(ack, expected, expected, free)
-            
+                free = self.buffer.freeSlots()
+                ack = RDTSegment(
+                    ackNum=segment.mask(expected - 1),
+                    flags=segment.FLAG_ACK,
+                    rcvWin=free,
+                )
+                self.sock.sendto(ack.pack(), self.channelAddr)
+                expected = self.buffer.firstEmpty()
+                segment.traceSend(ack, expected, expected, free)
+                continue
+
+            if segment.inWindow(seg.seqNum, segment.mask(expected), self.window):
+                distance = segment.mask(seg.seqNum - segment.mask(expected))
+                index = expected + distance
+                already_stored = self.buffer.get(index) is not None
+                stored = False if already_stored else self.buffer.putSeqNum(seg, index)
+
+                if stored or already_stored:
+                    if already_stored:
+                        segment.traceDrop(seg.seqNum, "dup")
+                    free = self.buffer.freeSlots()
+                    ack = RDTSegment(ackNum=segment.mask(index),
+                                     flags=segment.FLAG_ACK,
+                                     rcvWin=free)
+                    self.sock.sendto(ack.pack(), self.channelAddr)
+                    expected = self.buffer.firstEmpty()
+                    segment.traceSend(ack, expected, expected, free)
+                else:
+                    segment.traceDrop(seg.seqNum, "window")
+                    free = self.buffer.freeSlots()
+                    if free == 0 and expected > 0:
+                        ack = RDTSegment(ackNum=segment.mask(expected - 1),
+                                         flags=segment.FLAG_ACK,
+                                         rcvWin=free)
+                        self.sock.sendto(ack.pack(), self.channelAddr)
+                        segment.traceSend(ack, expected, expected, free)
+
+            elif segment.inWindow(seg.seqNum,
+                                  segment.mask(expected - self.window),
+                                  self.window):
+                segment.traceDrop(seg.seqNum, "dup")
+                free = self.buffer.freeSlots()
+                ack = RDTSegment(ackNum=segment.mask(seg.seqNum),
+                                 flags=segment.FLAG_ACK,
+                                 rcvWin=free)
+                self.sock.sendto(ack.pack(), self.channelAddr)
+                segment.traceSend(ack, expected, expected, free)
+
     def waitClosed(self):
         """Block until the connection has been taken down, and report whether
         it was taken down cleanly.

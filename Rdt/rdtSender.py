@@ -1,4 +1,4 @@
-# Name: Gavin Burns (301634542), <partner> (<their number>)
+# Name: Gavin Burns (301634542), Stefan Pricope (301462068)
 """The sending half of the protocol: Go-Back-N and Selective Repeat.
 
 Stop-and-wait is Go-Back-N with a window of one, so build task 1 in a way that
@@ -69,7 +69,8 @@ class Sender:
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
-        self.buffer = RdtBuffer(config.WINDOW)
+        self.window = segment.checkWindow(protocol)
+        self.buffer = RdtBuffer(self.window)
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
         # self.lock guard
@@ -80,6 +81,7 @@ class Sender:
         self.timeouts = 0
         self.fin_seq = None
         self.fin_acked = threading.Event()
+        self.retries = {}
 
     def start(self):
         """Start the network thread.
@@ -132,7 +134,9 @@ class Sender:
             self.sock.sendto(seg.pack(), self.channelAddr)
             self.sent_next = index + 1
             segment.traceSend(seg, base, self.sent_next, win)
-            if self.deadline is None:
+            if self.protocol == "sr":
+                seg.deadline = time.monotonic() + config.RTO_INIT
+            elif self.deadline is None:
                 self.deadline = time.monotonic() + config.RTO_INIT
         return True
 
@@ -161,7 +165,7 @@ class Sender:
 
             with self.lock:
                 if (just_ack := ack is not None and ack.isAck):
-                    self.buffer.setLimit(min(config.WINDOW, ack.rcvWin))
+                    self.buffer.setLimit(min(self.window, ack.rcvWin))
                     self.timeouts = 0
                 with self.buffer.cv:
                     base = self.buffer.base
@@ -172,15 +176,43 @@ class Sender:
                         # Map the wire ACK to an index in the transmitted window.
                         distance = segment.mask(ack.ackNum - segment.mask(base))
                         last = base + distance
-                        if segment.mask(ack.ackNum) == ack.ackNum and last < self.sent_next:
-                            for index in range(base, last + 1):
-                                self.buffer.markAcked(index)
-                            base = last + 1
-                            self.deadline = None
-                            if base < self.sent_next:
-                                self.deadline = time.monotonic() + config.RTO_INIT
+                        if (segment.mask(ack.ackNum) == ack.ackNum
+                                and segment.inWindow(ack.ackNum, segment.mask(base),
+                                                     self.sent_next - base)):
+                            if self.protocol == "gbn":
+                                for index in range(base, last + 1):
+                                    self.buffer.markAcked(index)
+                                base = last + 1
+                                self.deadline = None
+                                if base < self.sent_next:
+                                    self.deadline = time.monotonic() + config.RTO_INIT
+                            else:
+                                acked_seg = self.buffer.get(last)
+                                if acked_seg is not None:
+                                    acked_seg.deadline = None
+                                self.buffer.markAcked(last)
                     elif just_ack and ack.ackNum == self.fin_seq:
                         self.fin_acked.set()
+
+                if self.protocol == "sr":
+                    with self.buffer.cv:
+                        base = self.buffer.base
+                        win = self.buffer.limit
+                    for index in range(base, self.sent_next):
+                        seg = self.buffer.get(index)
+                        if (seg is None or seg.acked or seg.deadline is None
+                                or time.monotonic() < seg.deadline):
+                            continue
+                        self.retries[index] = self.retries.get(index, 0) + 1
+                        if self.retries[index] > MAX_RETRIES:
+                            self.failed = "receiver stopped responding"
+                            seg.deadline = None
+                            continue
+                        segment.traceTimeout(seg.seqNum, base, self.sent_next)
+                        self.sock.sendto(seg.pack(), self.channelAddr)
+                        segment.traceSend(seg, base, self.sent_next, win)
+                        seg.deadline = time.monotonic() + config.RTO_INIT
+                    continue
 
                 if self.deadline is None or time.monotonic() < self.deadline:
                     continue
