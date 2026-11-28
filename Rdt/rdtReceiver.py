@@ -1,4 +1,4 @@
-# Name: Gavin Burns (301634542), Stefan Pricope (301462068)
+# Name: Gavin Burns (301634542), Stefan Pricope (301462068), Lucas Stolba (301555531)
 """The receiving half of the protocol: Go-Back-N and Selective Repeat.
 
 Go-Back-N keeps a receive window of one and buffers nothing. Selective Repeat

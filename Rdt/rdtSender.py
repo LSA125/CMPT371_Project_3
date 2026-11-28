@@ -1,4 +1,4 @@
-# Name: Gavin Burns (301634542), Stefan Pricope (301462068)
+# Name: Gavin Burns (301634542), Stefan Pricope (301462068), Lucas Stolba (301555531)
 """The sending half of the protocol: Go-Back-N and Selective Repeat.
 
 Stop-and-wait is Go-Back-N with a window of one, so build task 1 in a way that
