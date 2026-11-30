@@ -1,4 +1,4 @@
-# Name: Gavin Burns (301634542), Stefan Pricope (301462068)
+# Name: Gavin Burns (301634542), Stefan Pricope (301462068), Lucas Stolba (301555531)
 """The segment format, the checksum, the sequence space, and the shared buffer.
 
 Both of your programs import this module, which is why the seed lives here: it
